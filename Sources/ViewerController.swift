@@ -34,6 +34,14 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
     private var fullResolution = false
     private var quarterTurns = 0
 
+    // The next photo in the direction of travel, decoded ahead so ↑/↓ shows it at once.
+    // One slot only (~20–35 MB), dropped as soon as the user goes elsewhere.
+    private var prefetched: (url: URL, image: CGImage)? {
+        didSet { if oldValue != nil, prefetched == nil { releaseMemorySoon() } }
+    }
+    private var fitDecode: (url: URL, op: Operation)? // fit-size decode in flight (shown or ahead)
+    private var step = 1
+
     private var hideRaw: Bool {
         get { UserDefaults.standard.bool(forKey: "hideRaw") }
         set { UserDefaults.standard.set(newValue, forKey: "hideRaw") }
@@ -201,11 +209,13 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
             $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
         }
         thumbs.removeAllObjects()
+        prefetched = nil
         applyFilter()
     }
 
     /// Optionally hide RAW files that have a JPG/HEIC twin with the same name.
     private func applyFilter() {
+        prefetched = nil
         if hideRaw {
             let processed = Set(allItems.filter { $0.kind == .image && !$0.type.conforms(to: .rawImage) }
                 .map { $0.url.deletingPathExtension().lastPathComponent })
@@ -238,9 +248,15 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         window?.subtitle = "\(i + 1) of \(items.count)" + (bytes.map { " · \($0)" } ?? "")
         window?.representedURL = item.url
         guard item.url != shown?.url else { return }
+        if let prev = shown, let p = items.firstIndex(where: { $0.url == prev.url }), p != i {
+            step = i > p ? 1 : -1
+        }
         shown = item
 
-        decoder.cancelAllOperations()
+        // Keep a decode already running for this very file (it was being fetched ahead).
+        let keep = fitDecode?.url == item.url ? fitDecode?.op : nil
+        for op in decoder.operations where op !== keep { op.cancel() }
+        if keep == nil { fitDecode = nil }
         spinner.stopAnimation(nil)
         message.isHidden = true
         if item.kind != .video { stopVideo() }
@@ -279,41 +295,120 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         zoomBitmap = nil
         fullResolution = false
         releaseMemorySoon() // return the previous photo's buffers to macOS
-        imageView.image = thumbs.object(forKey: item.url as NSURL) // instant, sharpened once decoded
-        spinner.startAnimation(nil)
-        decode(item, full: false)
+        if let p = prefetched, p.url == item.url {
+            prefetched = nil
+            bitmap = p.image
+            renderBitmap()
+            prefetchNext()
+            return
+        }
+        prefetched = nil // went the other way or jumped: don't hold it
+        // Instant stand-in: the sidebar thumbnail blown up to the size the photo will have,
+        // so only the sharpness changes when the real decode lands (not size, not position).
+        imageView.image = placeholder(for: item)
+        if imageView.image == nil { spinner.startAnimation(nil) }
+        if fitDecode?.url != item.url { decodeFit(item) }
     }
 
-    /// Decode at screen size (never full size: a 24 MP DNG is ~100 MB decoded).
-    /// Full resolution is decoded only once the user zooms in.
-    private func decode(_ item: Item, full: Bool) {
-        let screen = window?.screen ?? NSScreen.main
-        let scale = screen?.backingScaleFactor ?? 2
-        let screenPixels = Int(max(screen?.frame.width ?? 1600, screen?.frame.height ?? 1000) * scale)
-        let maxPixels = full ? max(4096, screenPixels) : screenPixels
+    private func placeholder(for item: Item) -> NSImage? {
+        guard let thumb = thumbs.object(forKey: item.url as NSURL) else { return nil }
+        let box = zoomScroll.contentSize
+        let w = thumb.size.width, h = thumb.size.height
+        guard w > 0, h > 0, box.width > 0, box.height > 0 else { return thumb }
+        let scale = window?.backingScaleFactor ?? 2
+        var limit = box
+        if item.type.conforms(to: .rawImage) { // Quick Look develops RAW at most 2560 px
+            let side = CGFloat(min(decodeSize(full: false).maxPixels, 2560)) / scale
+            limit = NSSize(width: min(box.width, side), height: min(box.height, side))
+        }
+        // Small photos are shown at their own size, not stretched: cap the stand-in the same way.
+        // (Header read only; RAW files are always big and skipping them avoids the RAW pipeline.)
+        if !item.type.conforms(to: .rawImage), let px = Self.pixelSize(item.url) {
+            limit = NSSize(width: min(box.width, px.width / scale), height: min(box.height, px.height / scale))
+        }
+        let f = min(limit.width / w, limit.height / h)
+        guard let copy = thumb.copy() as? NSImage else { return thumb }
+        copy.size = NSSize(width: (w * f).rounded(), height: (h * f).rounded())
+        return copy
+    }
+
+    private static func pixelSize(_ url: URL) -> NSSize? {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, noCache),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, noCache) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? CGFloat,
+              let h = p[kCGImagePropertyPixelHeight] as? CGFloat else { return nil }
+        let turned = ((p[kCGImagePropertyOrientation] as? Int) ?? 1) >= 5
+        return turned ? NSSize(width: h, height: w) : NSSize(width: w, height: h)
+    }
+
+    /// Fit-size decode of the shown photo, or of the next one ahead of time.
+    private func decodeFit(_ item: Item, ahead: Bool = false) {
+        let (maxPixels, scale) = decodeSize(full: false)
         let url = item.url
+        let raw = item.type.conforms(to: .rawImage)
         let op = BlockOperation()
+        op.queuePriority = ahead ? .low : .normal // a zoom-in decode goes first
         op.addExecutionBlock { [weak self, weak op] in
             guard let op, !op.isCancelled else { return }
-            let raw = item.type.conforms(to: .rawImage)
-            let result = Self.decode(url, maxPixels: maxPixels, viaQuickLook: raw && !full, scale: scale)
+            let result = Self.decode(url, maxPixels: maxPixels, viaQuickLook: raw, scale: scale)
             DispatchQueue.main.async {
-                guard let self, !op.isCancelled, self.shown?.url == url else { return }
+                guard let self else { return }
+                if self.fitDecode?.op === op { self.fitDecode = nil }
+                guard !op.isCancelled else { self.releaseMemorySoon(); return } // its bitmap is garbage now
+                guard self.shown?.url == url else {
+                    if case .still(let cg)? = result { self.prefetched = (url, cg) }
+                    return
+                }
                 self.spinner.stopAnimation(nil)
                 switch result {
                 case .animated(let image):
                     self.imageView.image = image
                 case .still(let cg):
-                    if full {
-                        guard self.zoomScroll.magnification > 1.01 else { self.fullResolution = false; return }
-                        self.zoomBitmap = cg
-                    } else {
-                        self.bitmap = cg
-                    }
+                    self.bitmap = cg
                     self.renderBitmap()
                 case nil:
                     if self.imageView.image == nil { self.showMessage("This image can't be opened.") }
                 }
+                self.prefetchNext()
+            }
+        }
+        fitDecode = (url, op)
+        decoder.addOperation(op)
+    }
+
+    private func prefetchNext() {
+        guard fitDecode == nil, let shown,
+              let i = items.firstIndex(where: { $0.url == shown.url }) else { return }
+        let n = i + step
+        guard items.indices.contains(n), items[n].kind == .image,
+              prefetched?.url != items[n].url else { return }
+        prefetched = nil
+        decodeFit(items[n], ahead: true)
+    }
+
+    private func decodeSize(full: Bool) -> (maxPixels: Int, scale: CGFloat) {
+        let screen = window?.screen ?? NSScreen.main
+        let scale = screen?.backingScaleFactor ?? 2
+        let screenPixels = Int(max(screen?.frame.width ?? 1600, screen?.frame.height ?? 1000) * scale)
+        return (full ? max(4096, screenPixels) : screenPixels, scale)
+    }
+
+    /// Sharper decode for zooming in (fit size comes from `decodeFit`; never full size up
+    /// front: a 24 MP DNG is ~100 MB decoded).
+    private func decodeZoom(_ item: Item) {
+        let (maxPixels, scale) = decodeSize(full: true)
+        let url = item.url
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            guard let op, !op.isCancelled else { return }
+            let result = Self.decode(url, maxPixels: maxPixels, viaQuickLook: false, scale: scale)
+            DispatchQueue.main.async {
+                guard let self, !op.isCancelled, self.shown?.url == url else { return }
+                guard case .still(let cg)? = result else { return }
+                guard self.zoomScroll.magnification > 1.01 else { self.fullResolution = false; return }
+                self.zoomBitmap = cg
+                self.renderBitmap()
             }
         }
         decoder.addOperation(op)
@@ -404,6 +499,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
     }
 
     private func clearPhoto() {
+        prefetched = nil
         bitmap = nil
         zoomBitmap = nil
         fullResolution = false
@@ -463,7 +559,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
     private func loadFullResolutionIfNeeded() {
         guard let item = shown, item.kind == .image, !fullResolution, bitmap != nil else { return }
         fullResolution = true // don't queue twice
-        decode(item, full: true)
+        decodeZoom(item)
     }
 
     private func zoom(by factor: CGFloat) {
@@ -616,6 +712,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
 
     func windowWillClose(_ notification: Notification) {
         decoder.cancelAllOperations()
+        prefetched = nil
         player.replaceCurrentItem(with: nil)
         pdfView.document = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
@@ -712,3 +809,4 @@ final class ThumbCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError() }
 }
+

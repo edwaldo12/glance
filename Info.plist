@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>com.edwaldo.glance</string>
+	<key>CFBundleName</key><string>Glance</string>
+	<key>CFBundleDisplayName</key><string>Glance</string>
+	<key>CFBundleExecutable</key><string>Glance</string>
+	<key>CFBundleIconFile</key><string>Glance</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSHumanReadableCopyright</key><string>Photo, video and PDF viewer.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>Glance reads the folder of the file you open so it can show the other photos and videos next to it.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>Glance reads the folder of the file you open so it can show the other photos and videos next to it.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>Glance reads the folder of the file you open so it can show the other photos and videos next to it.</string>
+	<key>NSRemovableVolumesUsageDescription</key><string>Glance reads the folder of the file you open so it can show the other photos and videos next to it.</string>
+	<key>NSNetworkVolumesUsageDescription</key><string>Glance reads the folder of the file you open so it can show the other photos and videos next to it.</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Video</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Default</string>
+			<key>LSItemContentTypes</key><array><string>public.movie</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>Image</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Default</string>
+			<key>LSItemContentTypes</key><array><string>public.image</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>PDF</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>Folder</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>None</string>
+			<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,700 @@
+import AppKit
+import AVKit
+import PDFKit
+import QuickLookThumbnailing
+import UniformTypeIdentifiers
+
+/// One window: thumbnail strip on the left, the selected photo, video or PDF on the right.
+final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemValidation,
+    NSTableViewDataSource, NSTableViewDelegate {
+
+    enum Kind { case image, video, pdf }
+    struct Item { let url: URL; let kind: Kind; let type: UTType }
+
+    var onClose: (() -> Void)?
+
+    private var folder: URL?
+    private var allItems: [Item] = []
+    private var items: [Item] = []
+    private var shown: Item?
+
+    private let table = NSTableView()
+    private let stage = StageView()
+    private let zoomScroll = NSScrollView()
+    private let imageView = NSImageView()
+    private let playerView = AVPlayerView()
+    private let player = AVPlayer()
+    private let pdfView = PDFView()
+    private let message = NSTextField(wrappingLabelWithString: "")
+    private let spinner = NSProgressIndicator()
+
+    // Photo state: a screen-sized bitmap, a sharper one only while zoomed in, and view rotation.
+    private var bitmap: CGImage?
+    private var zoomBitmap: CGImage?
+    private var fullResolution = false
+    private var quarterTurns = 0
+
+    private var hideRaw: Bool {
+        get { UserDefaults.standard.bool(forKey: "hideRaw") }
+        set { UserDefaults.standard.set(newValue, forKey: "hideRaw") }
+    }
+
+    // Small in-memory caches only; Quick Look keeps its own thumbnail cache on disk.
+    private let thumbs: NSCache<NSURL, NSImage> = {
+        let c = NSCache<NSURL, NSImage>()
+        c.countLimit = 80
+        return c
+    }()
+    private let decoder: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private static let playableTypes: [UTType] =
+        AVURLAsset.audiovisualTypes().compactMap { UTType($0.rawValue) }
+    private var keyMonitor: Any?
+
+    init() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.minSize = NSSize(width: 560, height: 380)
+        window.tabbingMode = .disallowed
+        window.isReleasedWhenClosed = false
+        super.init(window: window)
+        window.delegate = self
+        window.contentViewController = makeSplit()
+        window.center()
+        window.setFrameAutosaveName("GlanceViewer")
+        player.actionAtItemEnd = .pause
+        installKeys()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: Layout
+
+    private func makeSplit() -> NSSplitViewController {
+        // Sidebar
+        table.addTableColumn(NSTableColumn(identifier: .init("c")))
+        table.headerView = nil
+        table.rowHeight = 112
+        table.intercellSpacing = NSSize(width: 0, height: 4)
+        table.style = .sourceList
+        table.backgroundColor = .clear
+        table.dataSource = self
+        table.delegate = self
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        let sidebarVC = NSViewController()
+        sidebarVC.view = scroll
+
+        // Stage: zoomable photo, video player, PDF, or a message.
+        stage.wantsLayer = true
+        stage.layer?.backgroundColor = NSColor(white: 0.08, alpha: 1).cgColor
+        imageView.imageScaling = .scaleProportionallyDown
+        imageView.imageAlignment = .alignCenter
+        imageView.animates = true
+        zoomScroll.documentView = imageView
+        zoomScroll.drawsBackground = false
+        zoomScroll.allowsMagnification = true
+        zoomScroll.minMagnification = 1
+        zoomScroll.maxMagnification = 8
+        zoomScroll.hasHorizontalScroller = true
+        zoomScroll.hasVerticalScroller = true
+        zoomScroll.autohidesScrollers = true
+        zoomScroll.scrollerStyle = .overlay
+        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(doubleClicked(_:)))
+        doubleClick.numberOfClicksRequired = 2
+        zoomScroll.addGestureRecognizer(doubleClick)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(magnified), name: NSScrollView.didEndLiveMagnifyNotification,
+            object: zoomScroll)
+        stage.onLayout = { [weak self] in self?.fitImageFrame() }
+
+        playerView.player = player
+        playerView.controlsStyle = .floating
+        playerView.showsFullScreenToggleButton = true
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.backgroundColor = NSColor(white: 0.08, alpha: 1)
+        message.alignment = .center
+        message.textColor = .secondaryLabelColor
+        message.font = .systemFont(ofSize: 14)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+
+        for v in [zoomScroll, playerView, pdfView] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.isHidden = true
+            stage.addSubview(v)
+            NSLayoutConstraint.activate([
+                v.leadingAnchor.constraint(equalTo: stage.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
+                v.topAnchor.constraint(equalTo: stage.topAnchor),
+                v.bottomAnchor.constraint(equalTo: stage.bottomAnchor),
+            ])
+        }
+        for v in [message, spinner] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            stage.addSubview(v)
+            NSLayoutConstraint.activate([
+                v.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
+                v.centerYAnchor.constraint(equalTo: stage.centerYAnchor),
+            ])
+        }
+        message.widthAnchor.constraint(lessThanOrEqualToConstant: 420).isActive = true
+        let stageVC = NSViewController()
+        stageVC.view = stage
+
+        let split = NSSplitViewController()
+        let side = NSSplitViewItem(sidebarWithViewController: sidebarVC)
+        side.minimumThickness = 150
+        side.maximumThickness = 260
+        split.addSplitViewItem(side)
+        split.addSplitViewItem(NSSplitViewItem(viewController: stageVC))
+        return split
+    }
+
+    /// At 1× the photo exactly fills the stage; zooming magnifies this frame.
+    private func fitImageFrame() {
+        let size = zoomScroll.contentSize
+        if imageView.frame.size != size { imageView.frame = NSRect(origin: .zero, size: size) }
+    }
+
+    // MARK: Opening
+
+    /// Open file(s) (shows their whole folder, like Windows Photos) or a folder.
+    /// Several files = Finder "select all + open": start at the first one by name.
+    func open(_ urls: [URL]) {
+        let url = urls.min {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }!
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        let dir = isDir ? url : url.deletingLastPathComponent()
+        if dir.standardizedFileURL != folder?.standardizedFileURL || !allItems.contains(where: { $0.url == url }) {
+            load(dir)
+        }
+        if isDir { select(0); return }
+        // A hidden RAW copy was opened directly: show it anyway.
+        if !items.contains(where: { $0.url == url }), hideRaw { hideRaw = false; applyFilter() }
+        select(items.firstIndex { $0.url == url } ?? 0)
+    }
+
+    private func load(_ dir: URL) {
+        folder = dir
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentTypeKey],
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants])) ?? []
+        allItems = urls.compactMap { u in
+            guard let type = try? u.resourceValues(forKeys: [.contentTypeKey]).contentType else { return nil }
+            if type.conforms(to: .movie) { return Item(url: u, kind: .video, type: type) }
+            if type.conforms(to: .pdf) { return Item(url: u, kind: .pdf, type: type) }
+            if type.conforms(to: .image) { return Item(url: u, kind: .image, type: type) }
+            return nil
+        }.sorted {
+            $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
+        }
+        thumbs.removeAllObjects()
+        applyFilter()
+    }
+
+    /// Optionally hide RAW files that have a JPG/HEIC twin with the same name.
+    private func applyFilter() {
+        if hideRaw {
+            let processed = Set(allItems.filter { $0.kind == .image && !$0.type.conforms(to: .rawImage) }
+                .map { $0.url.deletingPathExtension().lastPathComponent })
+            items = allItems.filter {
+                !($0.type.conforms(to: .rawImage)
+                  && processed.contains($0.url.deletingPathExtension().lastPathComponent))
+            }
+        } else {
+            items = allItems
+        }
+        table.reloadData()
+    }
+
+    private func select(_ index: Int) {
+        guard !items.isEmpty else { showNothing(); return }
+        let i = max(0, min(index, items.count - 1))
+        table.selectRowIndexes([i], byExtendingSelection: false)
+        table.scrollRowToVisible(i)
+        display(i) // also covers re-selecting the same row
+    }
+
+    // MARK: Showing one item
+
+    private func display(_ i: Int) {
+        let item = items[i]
+        let bytes = (try? item.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map {
+            ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)
+        }
+        window?.title = item.url.lastPathComponent
+        window?.subtitle = "\(i + 1) of \(items.count)" + (bytes.map { " · \($0)" } ?? "")
+        window?.representedURL = item.url
+        guard item.url != shown?.url else { return }
+        shown = item
+
+        decoder.cancelAllOperations()
+        spinner.stopAnimation(nil)
+        message.isHidden = true
+        if item.kind != .video { stopVideo() }
+        if item.kind != .pdf { pdfView.document = nil; pdfView.isHidden = true }
+        if item.kind != .image { clearPhoto() }
+
+        switch item.kind {
+        case .video:
+            guard Self.playableTypes.contains(where: { item.type.conforms(to: $0) }) else {
+                stopVideo()
+                showMessage("macOS can't play .\(item.url.pathExtension) files natively.\n"
+                    + "File ▸ Open in Preview / QuickTime, or use IINA/VLC for this one.")
+                return
+            }
+            playerView.isHidden = false
+            player.replaceCurrentItem(with: AVPlayerItem(url: item.url))
+            player.play()
+            window?.makeFirstResponder(table)
+        case .pdf:
+            pdfView.document = PDFDocument(url: item.url)
+            pdfView.isHidden = false
+            if pdfView.document == nil { showMessage("This PDF can't be opened.") }
+            window?.makeFirstResponder(pdfView) // ↑ ↓ space scroll pages; ← → change file
+        case .image:
+            showPhoto(item)
+            window?.makeFirstResponder(table)
+        }
+    }
+
+    private func showPhoto(_ item: Item) {
+        zoomScroll.isHidden = false
+        zoomScroll.magnification = 1
+        fitImageFrame()
+        quarterTurns = 0
+        bitmap = nil
+        zoomBitmap = nil
+        fullResolution = false
+        malloc_zone_pressure_relief(nil, 0) // return the previous photo's buffers to macOS
+        imageView.image = thumbs.object(forKey: item.url as NSURL) // instant, sharpened once decoded
+        spinner.startAnimation(nil)
+        decode(item, full: false)
+    }
+
+    /// Decode at screen size (never full size: a 24 MP DNG is ~100 MB decoded).
+    /// Full resolution is decoded only once the user zooms in.
+    private func decode(_ item: Item, full: Bool) {
+        let screen = window?.screen ?? NSScreen.main
+        let scale = screen?.backingScaleFactor ?? 2
+        let screenPixels = Int(max(screen?.frame.width ?? 1600, screen?.frame.height ?? 1000) * scale)
+        let maxPixels = full ? max(4096, screenPixels) : screenPixels
+        let url = item.url
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            guard let op, !op.isCancelled else { return }
+            let raw = item.type.conforms(to: .rawImage)
+            let result = Self.decode(url, maxPixels: maxPixels, viaQuickLook: raw && !full, scale: scale)
+            DispatchQueue.main.async {
+                guard let self, !op.isCancelled, self.shown?.url == url else { return }
+                self.spinner.stopAnimation(nil)
+                switch result {
+                case .animated(let image):
+                    self.imageView.image = image
+                case .still(let cg):
+                    if full {
+                        guard self.zoomScroll.magnification > 1.01 else { self.fullResolution = false; return }
+                        self.zoomBitmap = cg
+                    } else {
+                        self.bitmap = cg
+                    }
+                    self.renderBitmap()
+                case nil:
+                    if self.imageView.image == nil { self.showMessage("This image can't be opened.") }
+                }
+            }
+        }
+        decoder.addOperation(op)
+    }
+
+    private enum Decoded { case still(CGImage), animated(NSImage) }
+
+    /// RAW photos at fit size are developed by Quick Look in a system process: decoding RAW here
+    /// would leave ~60 MB of RAW-pipeline caches in Glance. Everything else (and zoomed-in
+    /// detail) is decoded here with ImageIO at the size actually needed.
+    private static func decode(_ url: URL, maxPixels: Int, viaQuickLook: Bool, scale: CGFloat) -> Decoded? {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, noCache) else { return nil }
+        if CGImageSourceGetCount(src) > 1, let type = CGImageSourceGetType(src) as String?,
+           [UTType.gif.identifier, UTType.webP.identifier, UTType.png.identifier].contains(type),
+           let image = NSImage(contentsOf: url) {
+            return .animated(image)
+        }
+        if viaQuickLook {
+            let side = min(CGFloat(maxPixels), 2560) / scale // Quick Look's largest size
+            let request = QLThumbnailGenerator.Request(
+                fileAt: url, size: CGSize(width: side, height: side), scale: scale,
+                representationTypes: .thumbnail)
+            var image: CGImage?
+            let done = DispatchSemaphore(value: 0)
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+                image = rep?.cgImage
+                done.signal()
+            }
+            done.wait()
+            if let image, let copy = screenReady(image) { return .still(copy) }
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary).map { .still($0) }
+    }
+
+    /// Redraw into the BGRA layout Core Animation displays as-is, so the screen layer doesn't
+    /// make its own copy and Quick Look's transfer buffer can be freed.
+    private static func screenReady(_ image: CGImage) -> CGImage? {
+        guard let ctx = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return image }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage()
+    }
+
+    /// Show `bitmap` with the current view rotation.
+    private func renderBitmap() {
+        guard let cg = zoomBitmap ?? bitmap else { return }
+        let scale = window?.backingScaleFactor ?? 2
+        let turns = ((quarterTurns % 4) + 4) % 4
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let size = turns % 2 == 0 ? NSSize(width: w / scale, height: h / scale)
+                                  : NSSize(width: h / scale, height: w / scale)
+        if turns == 0 {
+            imageView.image = NSImage(cgImage: cg, size: size)
+            return
+        }
+        imageView.image = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.translateBy(x: rect.midX, y: rect.midY)
+            ctx.rotate(by: -CGFloat(turns) * .pi / 2)
+            let drawn = turns % 2 == 0 ? rect.size : NSSize(width: rect.height, height: rect.width)
+            ctx.draw(cg, in: CGRect(x: -drawn.width / 2, y: -drawn.height / 2,
+                                    width: drawn.width, height: drawn.height))
+            return true
+        }
+    }
+
+    private func clearPhoto() {
+        bitmap = nil
+        zoomBitmap = nil
+        fullResolution = false
+        imageView.image = nil
+        zoomScroll.isHidden = true
+    }
+
+    private func stopVideo() {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        playerView.isHidden = true
+    }
+
+    private func showMessage(_ text: String) {
+        message.stringValue = text
+        message.isHidden = false
+    }
+
+    private func showNothing() {
+        shown = nil
+        stopVideo()
+        clearPhoto()
+        pdfView.document = nil
+        pdfView.isHidden = true
+        window?.title = folder?.lastPathComponent ?? "Glance"
+        window?.subtitle = ""
+        showMessage("No photos, videos or PDFs here.")
+    }
+
+    // MARK: Zoom & rotate
+
+    @objc private func doubleClicked(_ g: NSClickGestureRecognizer) {
+        if zoomScroll.magnification > 1.01 {
+            zoomScroll.animator().magnification = 1
+            dropZoomBitmap()
+        } else {
+            zoomScroll.animator().setMagnification(2.5, centeredAt: g.location(in: imageView))
+            loadFullResolutionIfNeeded()
+        }
+    }
+
+    @objc private func magnified() {
+        if zoomScroll.magnification > 1.2 { loadFullResolutionIfNeeded() }
+        else if zoomScroll.magnification <= 1.01 { dropZoomBitmap() }
+    }
+
+    /// Back at fit size: the sharp zoom copy is no longer needed.
+    private func dropZoomBitmap() {
+        fullResolution = false
+        guard zoomBitmap != nil else { return }
+        zoomBitmap = nil
+        renderBitmap()
+        malloc_zone_pressure_relief(nil, 0)
+    }
+
+    private func loadFullResolutionIfNeeded() {
+        guard let item = shown, item.kind == .image, !fullResolution, bitmap != nil else { return }
+        fullResolution = true // don't queue twice
+        decode(item, full: true)
+    }
+
+    private func zoom(by factor: CGFloat) {
+        let center = NSPoint(x: zoomScroll.contentView.bounds.midX, y: zoomScroll.contentView.bounds.midY)
+        let target = min(max(zoomScroll.magnification * factor, 1), 8)
+        zoomScroll.animator().setMagnification(target, centeredAt: center)
+        if target > 1.2 { loadFullResolutionIfNeeded() } else if target <= 1.01 { dropZoomBitmap() }
+    }
+
+    @objc func zoomIn(_ sender: Any?) {
+        if shown?.kind == .pdf { pdfView.zoomIn(nil) } else { zoom(by: 1.5) }
+    }
+
+    @objc func zoomOut(_ sender: Any?) {
+        if shown?.kind == .pdf { pdfView.zoomOut(nil) } else { zoom(by: 1 / 1.5) }
+    }
+
+    @objc func zoomToFit(_ sender: Any?) {
+        if shown?.kind == .pdf { pdfView.autoScales = true } else {
+            zoomScroll.animator().magnification = 1
+            dropZoomBitmap()
+        }
+    }
+
+    @objc func rotateLeft(_ sender: Any?) { rotate(by: -1) }
+    @objc func rotateRight(_ sender: Any?) { rotate(by: 1) }
+
+    private func rotate(by turns: Int) {
+        switch shown?.kind {
+        case .image:
+            quarterTurns += turns
+            zoomScroll.magnification = 1
+            zoomBitmap = nil
+            fullResolution = false
+            renderBitmap()
+        case .pdf:
+            if let page = pdfView.currentPage { page.rotation = (page.rotation + turns * 90 + 360) % 360 }
+        default: break
+        }
+    }
+
+    // MARK: Keys
+
+    private func installKeys() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.window,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+            else { return event }
+            let row = self.table.selectedRow
+            let pdf = self.shown?.kind == .pdf
+            switch event.keyCode {
+            case 123: self.select(row - 1); return nil // ←
+            case 124: self.select(row + 1); return nil // →
+            case 126: if pdf { return event }; self.select(row - 1); return nil // ↑ (scrolls a PDF)
+            case 125: if pdf { return event }; self.select(row + 1); return nil // ↓
+            case 115: self.select(0); return nil // Home
+            case 119: self.select(self.items.count - 1); return nil // End
+            case 49: // Space: play/pause video, page down in a PDF
+                if pdf { return event }
+                self.togglePlay()
+                return nil
+            case 53: // Esc
+                if self.window?.styleMask.contains(.fullScreen) == true {
+                    self.window?.toggleFullScreen(nil)
+                    return nil
+                }
+                return event
+            default: return event
+            }
+        }
+    }
+
+    private func togglePlay() {
+        guard let item = player.currentItem else { return }
+        if player.rate == 0 {
+            if item.duration.isNumeric, item.currentTime() >= item.duration { player.seek(to: .zero) }
+            player.play()
+        } else {
+            player.pause()
+        }
+    }
+
+    // MARK: Menu actions
+
+    @objc func revealInFinder(_ sender: Any?) {
+        guard let url = shown?.url else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    @objc func openInSystemApp(_ sender: Any?) {
+        guard let item = shown else { return }
+        let id = item.kind == .video ? "com.apple.QuickTimePlayerX" : "com.apple.Preview"
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        if item.kind == .video { player.pause() }
+        NSWorkspace.shared.open([item.url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    @objc func copy(_ sender: Any?) {
+        guard let url = shown?.url else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([url as NSURL])
+    }
+
+    @objc func toggleHideRaw(_ sender: Any?) {
+        let current = shown?.url
+        hideRaw.toggle()
+        applyFilter()
+        // Stay on the same photo, or on its JPG twin when its RAW copy was just hidden.
+        let base = current?.deletingPathExtension().lastPathComponent
+        let index = items.firstIndex { $0.url == current }
+            ?? items.firstIndex { $0.url.deletingPathExtension().lastPathComponent == base } ?? 0
+        select(index)
+    }
+
+    @objc func moveToTrash(_ sender: Any?) {
+        let row = table.selectedRow
+        guard row >= 0, row < items.count else { return }
+        let url = items[row].url
+        if shown?.url == url { stopVideo(); pdfView.document = nil; shown = nil }
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        } catch {
+            NSSound.beep()
+            return
+        }
+        allItems.removeAll { $0.url == url }
+        items.remove(at: row)
+        thumbs.removeObject(forKey: url as NSURL)
+        table.removeRows(at: [row], withAnimation: .effectFade)
+        select(row)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleHideRaw(_:)):
+            item.state = hideRaw ? .on : .off
+            return true
+        case #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(zoomToFit(_:)),
+             #selector(rotateLeft(_:)), #selector(rotateRight(_:)):
+            return shown?.kind == .image || shown?.kind == .pdf
+        case #selector(revealInFinder(_:)), #selector(moveToTrash(_:)),
+             #selector(openInSystemApp(_:)), #selector(copy(_:)):
+            return shown != nil
+        default:
+            return true
+        }
+    }
+
+    // MARK: Window
+
+    func windowWillClose(_ notification: Notification) {
+        decoder.cancelAllOperations()
+        player.replaceCurrentItem(with: nil)
+        pdfView.document = nil
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        NotificationCenter.default.removeObserver(self)
+        onClose?()
+    }
+
+    // MARK: Table
+
+    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let cell = tableView.makeView(withIdentifier: ThumbCell.id, owner: nil) as? ThumbCell ?? ThumbCell()
+        let item = items[row]
+        let url = item.url
+        cell.url = url
+        cell.label.stringValue = url.lastPathComponent
+        cell.badge.isHidden = item.kind != .video
+        if let cached = thumbs.object(forKey: url as NSURL) {
+            cell.thumb.image = cached
+            return cell
+        }
+        cell.thumb.image = nil
+        let scale = window?.backingScaleFactor ?? 2
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url, size: CGSize(width: 140, height: 84), scale: scale,
+            representationTypes: .thumbnail)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self, weak cell] rep, _ in
+            guard let image = rep?.nsImage else { return }
+            DispatchQueue.main.async {
+                self?.thumbs.setObject(image, forKey: url as NSURL)
+                if cell?.url == url { cell?.thumb.image = image }
+            }
+        }
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let row = table.selectedRow
+        if row >= 0, row < items.count { display(row) }
+    }
+}
+
+/// The right-hand area; tells the controller when its size changes.
+final class StageView: NSView {
+    var onLayout: (() -> Void)?
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+}
+
+/// Sidebar row: thumbnail, play badge for videos, file name.
+final class ThumbCell: NSTableCellView {
+    static let id = NSUserInterfaceItemIdentifier("thumb")
+    var url: URL?
+    let thumb = NSImageView()
+    let badge = NSImageView()
+    let label = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.id
+        thumb.imageScaling = .scaleProportionallyDown
+        thumb.wantsLayer = true
+        thumb.layer?.cornerRadius = 4
+        thumb.layer?.masksToBounds = true
+        badge.image = NSImage(systemSymbolName: "play.circle.fill", accessibilityDescription: "Video")?
+            .withSymbolConfiguration(.init(pointSize: 22, weight: .regular)
+                .applying(.init(paletteColors: [.white, NSColor.black.withAlphaComponent(0.45)])))
+        label.font = .systemFont(ofSize: 11)
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingMiddle
+        label.textColor = .secondaryLabelColor
+        for v in [thumb, badge, label] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            thumb.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            thumb.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            thumb.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            thumb.bottomAnchor.constraint(equalTo: label.topAnchor, constant: -3),
+            badge.centerXAnchor.constraint(equalTo: thumb.centerXAnchor),
+            badge.centerYAnchor.constraint(equalTo: thumb.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+        thumb.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        thumb.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}

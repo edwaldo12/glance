@@ -6,8 +6,15 @@ arrow keys to go through them.
 
 - **Native:** AppKit, AVKit, PDFKit and Quick Look. No Electron, no SwiftUI, no third-party code.
 - **Small:** about 340 KB on disk.
+- **Measured on an M-series Mac (macOS 27):**
+  - about 65 MB with a photo open;
+  - about 100 MB with a 24 MP DNG;
+  - about 80–160 MB while a 4K video plays;
+  - about 250 MB while zoomed into a 24 MP photo.
 - **Light on RAM:**
-  - Photos are rendered at screen size by Quick Look, in a separate system process. Full-detail decoding only happens while you are zoomed in, and is released when you zoom out.
+  - Photos are decoded at screen size, never at full size.
+  - RAW files (DNG, …) are developed by Quick Look in a separate system process, and zooming uses their embedded full-size preview, so the RAW pipeline never loads into Glance.
+  - Full-detail decoding happens only while you are zoomed in, and is released when you zoom out.
   - Thumbnails come from the system Quick Look cache, and Glance keeps only a small in-memory cache.
   - The app quits when you close its window.
 - **One window:** opening another file reuses the same window. Selecting everything in Finder and pressing ⌘O shows it all in that window.

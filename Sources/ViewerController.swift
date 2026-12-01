@@ -278,7 +278,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         bitmap = nil
         zoomBitmap = nil
         fullResolution = false
-        malloc_zone_pressure_relief(nil, 0) // return the previous photo's buffers to macOS
+        releaseMemorySoon() // return the previous photo's buffers to macOS
         imageView.image = thumbs.object(forKey: item.url as NSURL) // instant, sharpened once decoded
         spinner.startAnimation(nil)
         decode(item, full: false)
@@ -346,8 +346,10 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
             done.wait()
             if let image, let copy = screenReady(image) { return .still(copy) }
         }
+        // A RAW file's embedded full-size JPEG preview decodes without the RAW pipeline.
+        let raw = (CGImageSourceGetType(src) as String?).flatMap(UTType.init)?.conforms(to: .rawImage) ?? false
         let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            raw ? kCGImageSourceCreateThumbnailFromImageIfAbsent : kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
             kCGImageSourceShouldCacheImmediately: true,
@@ -390,6 +392,17 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         }
     }
 
+    /// Freed bitmaps stay reserved by malloc until asked; ask once the screen has let go of them.
+    private var reliefPending = false
+    private func releaseMemorySoon() {
+        guard !reliefPending else { return }
+        reliefPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.reliefPending = false
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
     private func clearPhoto() {
         bitmap = nil
         zoomBitmap = nil
@@ -400,6 +413,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
 
     private func stopVideo() {
         player.pause()
+        if player.currentItem != nil { releaseMemorySoon() }
         player.replaceCurrentItem(with: nil)
         playerView.isHidden = true
     }
@@ -443,7 +457,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         guard zoomBitmap != nil else { return }
         zoomBitmap = nil
         renderBitmap()
-        malloc_zone_pressure_relief(nil, 0)
+        releaseMemorySoon()
     }
 
     private func loadFullResolutionIfNeeded() {

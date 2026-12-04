@@ -186,7 +186,7 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         let dir = isDir ? url : url.deletingLastPathComponent()
         if dir.standardizedFileURL != folder?.standardizedFileURL || !allItems.contains(where: { $0.url == url }) {
-            load(dir)
+            load(dir, opened: isDir ? [] : urls)
         }
         if isDir { select(0); return }
         // A hidden RAW copy was opened directly: show it anyway.
@@ -194,13 +194,19 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         select(items.firstIndex { $0.url == url } ?? 0)
     }
 
-    private func load(_ dir: URL) {
+    /// `opened` are files handed to us directly. They are always shown, even when the
+    /// folder can't be listed: macOS blocks listing another app's container (WhatsApp,
+    /// Mail and Messages attachments) but still lets us read the file we were given.
+    private func load(_ dir: URL, opened: [URL] = []) {
         folder = dir
-        let urls = (try? FileManager.default.contentsOfDirectory(
+        var urls = (try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.contentTypeKey],
             options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants])) ?? []
+        let listed = Set(urls.map { $0.standardizedFileURL.path })
+        urls += opened.filter { !listed.contains($0.standardizedFileURL.path) }
         allItems = urls.compactMap { u in
-            guard let type = try? u.resourceValues(forKeys: [.contentTypeKey]).contentType else { return nil }
+            guard let type = (try? u.resourceValues(forKeys: [.contentTypeKey]).contentType)
+                    ?? UTType(filenameExtension: u.pathExtension) else { return nil }
             if type.conforms(to: .movie) { return Item(url: u, kind: .video, type: type) }
             if type.conforms(to: .pdf) { return Item(url: u, kind: .pdf, type: type) }
             if type.conforms(to: .image) { return Item(url: u, kind: .image, type: type) }

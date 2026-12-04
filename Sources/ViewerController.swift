@@ -669,6 +669,57 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
         NSPasteboard.general.writeObjects([url as NSURL])
     }
 
+    /// ⌘P: the standard print panel (printer, copies, pages, paper size, preview).
+    /// A PDF prints every page scaled to the paper; a photo prints on one page, fitted and
+    /// centred, turned the way it is shown.
+    @objc func printDocument(_ sender: Any?) {
+        guard let item = shown, let window else { return }
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        let op: NSPrintOperation?
+        switch item.kind {
+        case .pdf: op = pdfView.document?.printOperation(for: info, scalingMode: .pageScaleToFit, autoRotate: true)
+        case .image: op = photoPrintOperation(item.url, info)
+        case .video: op = nil
+        }
+        guard let op else { NSSound.beep(); return }
+        op.jobTitle = item.url.deletingPathExtension().lastPathComponent
+        op.printPanel.options.formUnion([.showsCopies, .showsPageRange, .showsPaperSize,
+                                         .showsOrientation, .showsScaling, .showsPreview])
+        op.runModal(for: window, delegate: self,
+                    didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
+    }
+
+    @objc private func printOperationDidRun(_ op: NSPrintOperation, success: Bool,
+                                            contextInfo: UnsafeMutableRawPointer?) {
+        releaseMemorySoon() // the print-size photo is gone with the operation
+    }
+
+    private func photoPrintOperation(_ url: URL, _ info: NSPrintInfo) -> NSPrintOperation? {
+        // 3600 px on the long side is 300 dpi on A4/Letter, without decoding a 24 MP photo in full.
+        let image: CGImage?
+        switch Self.decode(url, maxPixels: 3600, viaQuickLook: false, scale: 1) {
+        case .still(let cg): image = cg
+        case .animated(let ns): image = ns.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        case nil: image = nil
+        }
+        guard let image else { return nil }
+        let turns = ((quarterTurns % 4) + 4) % 4
+        var size = NSSize(width: image.width, height: image.height)
+        if turns % 2 == 1 { size = NSSize(width: size.height, height: size.width) }
+        info.orientation = size.width > size.height ? .landscape : .portrait
+        for m in [\NSPrintInfo.topMargin, \.bottomMargin, \.leftMargin, \.rightMargin] { info[keyPath: m] = 18 }
+        info.horizontalPagination = .fit
+        info.verticalPagination = .fit
+        info.isHorizontallyCentered = true
+        info.isVerticallyCentered = true
+        // Lay the photo out at the page's printable size; .fit rescales it if the paper changes.
+        let page = info.imageablePageBounds.size
+        let fit = min(page.width / size.width, page.height / size.height)
+        let view = PrintPhotoView(image: image, turns: turns,
+                                  size: NSSize(width: size.width * fit, height: size.height * fit))
+        return NSPrintOperation(view: view, printInfo: info)
+    }
+
     @objc func toggleHideRaw(_ sender: Any?) {
         let current = shown?.url
         hideRaw.toggle()
@@ -705,6 +756,8 @@ final class ViewerController: NSWindowController, NSWindowDelegate, NSMenuItemVa
             return true
         case #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(zoomToFit(_:)),
              #selector(rotateLeft(_:)), #selector(rotateRight(_:)):
+            return shown?.kind == .image || shown?.kind == .pdf
+        case #selector(printDocument(_:)):
             return shown?.kind == .image || shown?.kind == .pdf
         case #selector(revealInFinder(_:)), #selector(moveToTrash(_:)),
              #selector(openInSystemApp(_:)), #selector(copy(_:)):
@@ -816,3 +869,26 @@ final class ThumbCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
+/// One photo for printing, turned like the screen and filling its frame (which has its shape).
+private final class PrintPhotoView: NSView {
+    private let image: CGImage
+    private let turns: Int
+
+    init(image: CGImage, turns: Int, size: NSSize) {
+        self.image = image
+        self.turns = turns
+        super.init(frame: NSRect(origin: .zero, size: size))
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.interpolationQuality = .high
+        ctx.translateBy(x: bounds.midX, y: bounds.midY)
+        ctx.rotate(by: -CGFloat(turns) * .pi / 2)
+        let drawn = turns % 2 == 0 ? bounds.size : NSSize(width: bounds.height, height: bounds.width)
+        ctx.draw(image, in: CGRect(x: -drawn.width / 2, y: -drawn.height / 2,
+                                   width: drawn.width, height: drawn.height))
+    }
+}

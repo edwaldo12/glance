@@ -106,6 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .separator(),
             item("Move to Trash", #selector(V.moveToTrash(_:)), "\u{8}"),
             .separator(),
+            item("Print…", #selector(V.printDocument(_:)), "p"),
+            .separator(),
             item("Close", #selector(NSWindow.performClose(_:)), "w"),
         ])
         submenu("Edit", [

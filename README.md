@@ -44,6 +44,7 @@ MKV, AVI and WebM can't be played by macOS itself. Use IINA or VLC for those.
 | ⇧⌘D | Hide RAW copies (a DNG next to a JPG with the same name) |
 | ⌃⌘S | Show / hide the sidebar |
 | ⌃⌘F, Esc | Full screen / leave full screen |
+| ⌘P | Print the PDF or photo (the photo fills one page, turned as shown) |
 | ⌘C | Copy the file |
 | ⇧⌘O | Open in Preview / QuickTime |
 | ⇧⌘R | Show in Finder |
